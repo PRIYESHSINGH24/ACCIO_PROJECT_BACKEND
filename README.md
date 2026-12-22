@@ -1,8 +1,6 @@
 # Tomato Live — Order Dispatch & Live Tracking Backend
 
-Production-minded backend for **Tomato Live**, designed to handle **~50,000 food orders per day** in a single city with strict concurrency guarantees, asynchronous dispatch, real-time SSE tracking, signed payment webhooks, and grounded AI support.
-
-> **Project Status:** **Phase 0 Complete** (Repository inspection, architecture decisions, modular Spring Boot 3.3.4 / Java 21 scaffold, Docker Compose, GitHub Actions CI, and baseline docs). Business modules, migrations, APIs, and tests are implemented incrementally phase by phase.
+Production-minded backend for **Tomato Live**, designed to handle **~50,000 food orders per day** in a single city with PostgreSQL-enforced concurrency guarantees, transactional outbox + RabbitMQ async dispatch, Redis GEO rider tracking, multi-instance SSE tracking, signed payment webhooks, and grounded AI support.
 
 ---
 
@@ -17,25 +15,17 @@ flowchart LR
     PGW[Payment Provider] -->|HMAC-SHA256 Webhook| API
     C -->|SSE Stream| SSE[Realtime Tracking Gateway]
 
-    API -->|ACID Tx + Outbox| PG[(PostgreSQL)]
-    LOC -->|GEOADD + Heartbeat| RD[(Redis)]
-    PG -->|Outbox Relay| MQ[(RabbitMQ)]
+    API -->|ACID Tx + Outbox| PG[(PostgreSQL 16)]
+    LOC -->|GEOADD + Heartbeat ZSET| RD[(Redis 7)]
+    PG -->|Outbox Relay SKIP LOCKED| MQ[(RabbitMQ 3.13)]
     MQ -->|Async Jobs + DLQ| WRK[Dispatch Worker]
-    WRK -->|GEOSEARCH| RD
+    WRK -->|GEOSEARCH + Heartbeat Check| RD
     WRK -->|FOR UPDATE / Offers / Reservations| PG
-    WRK -->|Publish Tracking Events| RD
+    API -->|After-Commit Event| RD
+    LOC -->|Location + ETA Event| RD
     RD -->|Pub/Sub Fan-out| SSE
     SSE -->|Last-Event-ID Replay| PG
 ```
-
-### Core Architectural Principles
-
-1. **PostgreSQL is the single source of truth** for orders, payments, riders, capacity, offers, assignments, outbox events, and audit history.
-2. **No in-memory truth** — order assignments, capacity limits, and SSE distribution never rely on process-local state.
-3. **Redis GEO + Heartbeats** serve high-frequency rider pings (~5s) and fast radius discovery without flooding PostgreSQL writes.
-4. **Transactional Outbox + RabbitMQ** guarantee dispatch jobs are never lost between database commits and broker publishing; dispatch never executes synchronously inside HTTP requests.
-5. **Atomic capacity reservations** with `SELECT ... FOR UPDATE`, unique constraints, and DB/server-time expiry prevent double assignment, capacity overflow, and expired-offer acceptance races.
-6. **Fail-closed security** — stateless JWT RBAC, raw-body HMAC-SHA256 webhook verification with constant-time comparison, and feature-flagged evaluation endpoints disabled by default.
 
 ---
 
@@ -46,109 +36,105 @@ flowchart LR
 | Language | Java 21 (LTS) |
 | Framework | Spring Boot 3.3.4 |
 | Build Tool | Maven |
-| Database | PostgreSQL 16 + Flyway |
-| Geospatial & Pub/Sub | Redis 7 (`GEO`, heartbeats, Pub/Sub) |
-| Message Broker | RabbitMQ 3.13 (publisher confirms + DLQ) |
-| Security | Spring Security + JWT (`jjwt 0.12.6`) |
-| Real-Time Tracking | Server-Sent Events (SSE) |
+| Database & Migrations | PostgreSQL 16 + Flyway (`ddl-auto: validate`) |
+| Geospatial & Pub/Sub | Redis 7 (`GEO`, heartbeat `ZSET`, Pub/Sub) |
+| Message Broker | RabbitMQ 3.13 (publisher confirms, manual ack, DLQ) |
+| Auth | Spring Security + JWT (`jjwt 0.12.6`, HS256) |
+| Real-Time Tracking | Server-Sent Events (SSE) with Redis Pub/Sub fan-out |
 | API Docs | OpenAPI 3 / Swagger UI at `/docs` |
 | Formatting & Quality | Spotless (Google Java Format), Maven Enforcer, `-Xlint` |
-| Testing | JUnit 5, Mockito, Testcontainers |
-| Local Orchestration | Docker & Docker Compose |
-| CI/CD | GitHub Actions |
+| Testing | JUnit 5, Mockito, Testcontainers (PostgreSQL, Redis, RabbitMQ) |
+| Containers & CI | Docker, Docker Compose, GitHub Actions |
 
 ---
 
-## Modular Monolith Layout
+## Implemented API Contract
 
-All modules live under `com.tomatolive`:
+Swagger UI is exposed at **`/docs`** (OpenAPI JSON at `/v3/api-docs`).
 
-| Module | Responsibility |
-| --- | --- |
-| `auth` | JWT issuance/validation, security filter chain, RBAC |
-| `users` | User accounts and role management |
-| `actors` | Actor profiles and gated `POST /api/eval/actors` hook |
-| `restaurants` | Restaurants and menu items catalog |
-| `orders` | Order lifecycle, state machine, event history, idempotency |
-| `payments` | Payments and HMAC-SHA256 webhook verification |
-| `dispatch` | Outbox relay, RabbitMQ worker, offers, capacity reservations, retries/DLQ |
-| `riders` | Rider profiles, carrying capacity, availability state |
-| `locations` | 5-second rider GPS ingestion, Redis GEO, heartbeat/offline detection |
-| `tracking` | Authenticated SSE gateway, Redis Pub/Sub fan-out, Haversine ETA |
-| `support` | Grounded AI support adapter, allowlisted tools, delay classification |
-| `notifications` | Outbound notification hooks |
-| `common` | Shared error envelopes, exceptions, utilities |
-| `infrastructure` | Spring config, OpenAPI, Security baseline, time/clock, DB/Redis/MQ setup |
+| Method | Endpoint | Auth / Role | Summary |
+| --- | --- | --- | --- |
+| `POST` | `/api/orders` | `CUSTOMER` | Create order (starts `PAYMENT_PENDING`, server-calculated `BigDecimal` total, supports `Idempotency-Key`) |
+| `GET` | `/api/orders/{id}` | Owner / assigned rider / `ADMIN` | Fetch order (`id`, `status`, `total` always included) |
+| `POST` | `/api/orders/{id}/status` | Role-enforced | State machine transition (`409` illegal, `403` unauthorized); `READY` writes `ORDER_READY` outbox event |
+| `GET` | `/api/orders/{id}/track` | Owning `CUSTOMER` / `ADMIN` | Authenticated SSE stream (snapshot, `Last-Event-ID` replay, status/location/ETA updates, heartbeats) |
+| `POST` | `/api/riders/{id}/location` | Owning `RIDER` / `ADMIN` | Ingest GPS ping, reject out-of-order updates, update Redis GEO + heartbeat + estimated speed |
+| `GET` | `/api/riders/{id}/offers` | Owning `RIDER` / `ADMIN` | Returns `{"offers": [{"offer_id": "...", "order_id": "..."}]}` (excludes expired offers) |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | Owning `RIDER` / `ADMIN` | Atomic offer acceptance using PostgreSQL `NOW()` expiry check and lock ordering |
+| `POST` | `/api/payments/webhook` | Raw-body HMAC-SHA256 | Verifies `X-Signature`, timestamp drift, exact amount, deduplicates `event_id`; moves `PAYMENT_PENDING -> PLACED` |
+| `POST` | `/api/support/ask` | Owning `CUSTOMER` / `ADMIN` | Grounded AI support backed by explicit read-only tool allowlist & delay classifier |
+| `POST` | `/api/eval/actors` | Feature-flagged | Persists riders/restaurants/customers and returns real JWTs (enabled only when `ENABLE_EVAL_ACTORS=true`) |
 
 ---
 
-## API Contract (Target Endpoints)
+## Payment Webhook Signing Example
 
-- **Orders:** `POST /api/orders`, `POST /api/orders/:id/status`, `GET /api/orders/:id`, `GET /api/orders/:id/track`
-- **Riders:** `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `GET /api/riders/:id/offers`
-- **Payments:** `POST /api/payments/webhook`
-- **AI Support:** `POST /api/support/ask`
-- **Evaluation (feature-flagged):** `POST /api/eval/actors`
-- **Swagger UI:** `/docs` (OpenAPI JSON at `/v3/api-docs`)
+Header format: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`
 
----
-
-## Local Setup
-
-### Prerequisites
-- Java 21 (if multiple JDKs are installed, set `JAVA_HOME` to JDK 21)
-- Maven 3.9+
-- Docker & Docker Compose (for PostgreSQL, Redis, RabbitMQ, and Testcontainers)
-
-### 1. Configure Environment
 ```bash
-cp .env.example .env
-# Populate JWT_SECRET and PAYMENT_WEBHOOK_SECRET before running outside tests.
+SECRET="your_webhook_secret"
+TS=$(date +%s)
+BODY='{"id":"evt_123","type":"payment.succeeded","data":{"order_id":"<ORDER_UUID>","amount":250.00}}'
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk '{print $2}')
+
+curl -X POST http://localhost:8080/api/payments/webhook \
+  -H "Content-Type: application/json" \
+  -H "X-Signature: t=${TS},v1=${SIG}" \
+  --data-raw "$BODY"
 ```
 
-### 2. Start Infrastructure (or Full Stack)
+---
+
+## SSE Event Contract (`GET /api/orders/{id}/track`)
+
+- `snapshot` — Initial state (`id`, `status`, `total`, `assigned_rider_id`, `rider_location`, `eta`).
+- `status_update` — Durable transition events with numeric `id:` (matches `order_events.id` for `Last-Event-ID` replay).
+- `location_update` — Live rider position + Haversine/speed ETA (`available: false` when missing or stale > 60s).
+- `: heartbeat` — Periodic keep-alive comment every `SSE_HEARTBEAT_MS` (default 15000ms).
+
+---
+
+## Local Setup & Execution
+
 ```bash
-docker compose up -d postgres redis rabbitmq
-# Or build and start everything including the app:
+cp .env.example .env
+# Set JWT_SECRET and PAYMENT_WEBHOOK_SECRET in .env (never commit .env).
+
+# Start infrastructure + backend:
 docker compose up --build
 ```
 
-### 3. Build & Test
+### Build & Tests
+
 ```bash
-mvn spotless:check
-mvn test
-mvn verify   # Runs *IT.java Testcontainers integration tests (requires Docker)
+# On macOS with multiple JDKs, point JAVA_HOME to JDK 21:
+export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
+
+mvn -B spotless:check
+mvn -B test            # Fast unit tests (36 tests)
+mvn -B verify          # Testcontainers integration & concurrency tests (*IT.java, requires Docker)
+mvn -B -DskipTests package
 ```
 
-> On macOS with multiple Homebrew JDKs:
-> ```bash
-> JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home mvn test
-> ```
+### Load Simulator
+
+```bash
+# Evaluation scenario: 100 riders + 300 orders over 2 minutes
+python3 scripts/load_simulator.py \
+  --base-url http://localhost:8080 \
+  --webhook-secret "$PAYMENT_WEBHOOK_SECRET" \
+  --menu-item-id "<SEEDED_MENU_ITEM_UUID>" \
+  --riders 100 --orders 300 --duration-seconds 120 \
+  --output-json reports/sim-eval.json
+```
+
+> **Simulator Results:** Not yet executed on this host because Docker daemon was stopped locally during implementation. Run the command above against a live Docker Compose stack to capture actual measured P50/P95/P99 latency, throughput, duplicate assignment, and capacity metrics — no synthetic numbers are reported here.
 
 ---
 
-## Documentation Index
+## Documentation
 
-- [Architecture Decision Records (ADRs)](docs/architecture/decisions.md)
-- [Data Model Overview](docs/architecture/data-model.md)
+- [Architecture Decisions (ADRs)](docs/architecture/decisions.md)
+- [Data Model Reference](docs/architecture/data-model.md)
 - [Dispatch & Concurrency Design](docs/architecture/dispatch.md)
-
----
-
-## Implementation Roadmap
-
-- [x] **Phase 0:** Repository inspection, architecture decisions, Spring Boot scaffold, Docker Compose, CI
-- [ ] **Phase 1:** Database design, Flyway migrations, domain models
-- [ ] **Phase 2:** JWT authentication, roles, eval actors hook, order APIs
-- [ ] **Phase 3:** Order state machine and idempotency
-- [ ] **Phase 4:** Payment webhook verification
-- [ ] **Phase 5:** Rider location ingestion and Redis GEO
-- [ ] **Phase 6:** RabbitMQ and async dispatch + outbox relay
-- [ ] **Phase 7:** Atomic offers, capacity reservations, concurrency handling
-- [ ] **Phase 8:** Timeout handling, expiry race safety, rider acceptance
-- [ ] **Phase 9:** SSE tracking and Haversine ETA
-- [ ] **Phase 10:** Grounded AI support and delay classification
-- [ ] **Phase 11:** Integration, concurrency, and security tests
-- [ ] **Phase 12:** Load simulation (100 riders, 300 orders / 2 min) and optimization
-- [ ] **Phase 13:** Docker hardening, CI/CD, deployment docs
-- [ ] **Phase 14:** Security review, interview prep guide, final evaluation
+- [Technical Interview Preparation Guide](docs/interview-prep.md)
