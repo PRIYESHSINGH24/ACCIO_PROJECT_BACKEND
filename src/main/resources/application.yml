@@ -1,0 +1,96 @@
+server:
+  port: ${PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: tomato-live-backend
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://localhost:5432/tomatolive}
+    username: ${DATABASE_USERNAME:tomatolive}
+    password: ${DATABASE_PASSWORD:tomatolive}
+    hikari:
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:20}
+      minimum-idle: ${DB_POOL_MIN_IDLE:5}
+      connection-timeout: 5000
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+        format_sql: false
+
+  flyway:
+    enabled: ${FLYWAY_ENABLED:true}
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+
+  rabbitmq:
+    addresses: ${RABBITMQ_URL:amqp://guest:guest@localhost:5672}
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    listener:
+      simple:
+        acknowledge-mode: manual
+        prefetch: 10
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /docs
+    operations-sorter: method
+    tags-sorter: alpha
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+
+logging:
+  level:
+    root: ${LOG_LEVEL:INFO}
+    com.tomatolive: ${APP_LOG_LEVEL:INFO}
+
+tomato:
+  jwt:
+    # Override via JWT_SECRET in all non-local environments (minimum 32 bytes for HS256).
+    secret: ${JWT_SECRET:local-dev-only-change-me-32-byte-secret-key}
+    issuer: ${JWT_ISSUER:tomato-live}
+    audience: ${JWT_AUDIENCE:tomato-live-api}
+    expiration-seconds: ${JWT_EXPIRATION_SECONDS:86400}
+  payment:
+    # Never hard-code the payment webhook secret in source code; inject PAYMENT_WEBHOOK_SECRET via env.
+    webhook-secret: ${PAYMENT_WEBHOOK_SECRET:}
+    webhook-tolerance-seconds: ${PAYMENT_WEBHOOK_TOLERANCE_SECONDS:300}
+  eval:
+    enable-actors: ${ENABLE_EVAL_ACTORS:false}
+  dispatch:
+    radius-km: ${DISPATCH_RADIUS_KM:5.0}
+    offer-ttl-seconds: ${OFFER_TTL_SECONDS:30}
+    rider-offline-seconds: ${RIDER_OFFLINE_SECONDS:60}
+    max-retry-attempts: ${DISPATCH_MAX_RETRY_ATTEMPTS:5}
+    retry-base-delay-ms: ${DISPATCH_RETRY_BASE_DELAY_MS:1000}
+    worker-enabled: ${DISPATCH_WORKER_ENABLED:true}
+  tracking:
+    avg-city-speed-kmh: ${TRACKING_AVG_CITY_SPEED_KMH:24.0}
+    location-stale-seconds: ${RIDER_OFFLINE_SECONDS:60}
+    sse-heartbeat-ms: ${SSE_HEARTBEAT_MS:15000}
+  ai:
+    provider: ${AI_PROVIDER:deterministic}
+    api-key: ${AI_API_KEY:}

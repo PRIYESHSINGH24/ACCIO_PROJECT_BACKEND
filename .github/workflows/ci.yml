@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Format, Build, Unit & Integration Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Check Java code formatting (Spotless)
+        run: mvn -B spotless:check
+
+      - name: Compile with warnings and run unit tests
+        run: mvn -B test
+
+      - name: Run integration tests (Testcontainers)
+        run: mvn -B verify -DskipUnitTests=true
+
+      - name: Build Docker image
+        run: docker build -t tomato-live:ci .
