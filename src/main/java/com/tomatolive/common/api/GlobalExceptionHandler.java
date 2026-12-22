@@ -1,5 +1,6 @@
 package com.tomatolive.common.api;
 
+import com.tomatolive.common.exception.DomainException;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Clock;
 import java.time.Instant;
@@ -47,6 +48,18 @@ public class GlobalExceptionHandler {
         "You do not have permission to perform this action",
         request,
         Map.of());
+  }
+
+  @ExceptionHandler(DomainException.class)
+  public ResponseEntity<ApiErrorResponse> handleDomain(
+      DomainException ex, HttpServletRequest request) {
+    return build(ex.getStatus(), ex.getCode(), ex.getMessage(), request, Map.of());
+  }
+
+  @ExceptionHandler(IllegalArgumentException.class)
+  public ResponseEntity<ApiErrorResponse> handleIllegalArgument(
+      IllegalArgumentException ex, HttpServletRequest request) {
+    return build(HttpStatus.BAD_REQUEST, "BAD_REQUEST", ex.getMessage(), request, Map.of());
   }
 
   @ExceptionHandler(ResponseStatusException.class)
