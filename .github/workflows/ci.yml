@@ -34,7 +34,25 @@ jobs:
       - name: Run integration tests (Testcontainers)
         env:
           DOCKER_API_VERSION: "1.44"
-        run: mvn -B verify -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
+        shell: bash
+        run: |
+          set +e
+          mvn -B verify -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false > /tmp/it-mvn.log 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "Maven exited with status $status"
+            tail -n 120 /tmp/it-mvn.log
+            if [ -d target/failsafe-reports ]; then
+              for report in target/failsafe-reports/*.txt; do
+                [ -e "$report" ] || continue
+                message=$(tr '\n' ' ' < "$report" | cut -c1-10000)
+                echo "::error title=Integration report $(basename "$report")::${message}"
+              done
+            fi
+            log_tail=$(tail -n 80 /tmp/it-mvn.log | tr '\n' ' ' | cut -c1-8000)
+            echo "::error title=Integration Maven log tail::${log_tail}"
+          fi
+          exit $status
 
       - name: Build Docker image
         run: docker build -t tomato-live:ci .
