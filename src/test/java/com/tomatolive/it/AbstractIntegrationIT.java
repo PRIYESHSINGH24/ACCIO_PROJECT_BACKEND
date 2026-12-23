@@ -1,5 +1,6 @@
 package com.tomatolive.it;
 
+import java.util.List;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -7,31 +8,34 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.RabbitMQContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.lifecycle.Startables;
 import org.testcontainers.utility.DockerImageName;
 
-@Testcontainers
+/**
+ * Singleton containers: the containers start once per JVM and are not stopped after each test
+ * class, so the cached Spring context keeps a valid PostgreSQL port across all IT classes.
+ */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureMockMvc
 public abstract class AbstractIntegrationIT {
 
   protected static final String TEST_WEBHOOK_SECRET = "whsec_aiopen_r2_test";
 
-  @Container
   static final PostgreSQLContainer<?> POSTGRES =
       new PostgreSQLContainer<>(DockerImageName.parse("postgres:16-alpine"))
           .withDatabaseName("tomatolive")
           .withUsername("tomatolive")
           .withPassword("tomatolive");
 
-  @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(DockerImageName.parse("redis:7-alpine")).withExposedPorts(6379);
 
-  @Container
   static final RabbitMQContainer RABBITMQ =
       new RabbitMQContainer(DockerImageName.parse("rabbitmq:3.13-alpine"));
+
+  static {
+    Startables.deepStart(List.of(POSTGRES, REDIS, RABBITMQ)).join();
+  }
 
   @DynamicPropertySource
   static void registerProperties(DynamicPropertyRegistry registry) {
