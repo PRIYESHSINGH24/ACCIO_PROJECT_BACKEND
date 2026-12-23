@@ -21,7 +21,46 @@ import statistics
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects so a local simulator cannot be sent to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        raise urllib.error.HTTPError(req.full_url, code, "Redirects are not allowed", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def validate_base_url(raw: str) -> str:
+    """Accept only http(s) URLs on the local machine."""
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise SystemExit("--base-url must use http or https")
+    if parsed.username or parsed.password:
+        raise SystemExit("--base-url must not contain credentials")
+    host = (parsed.hostname or "").lower()
+    if host not in LOOPBACK_HOSTS:
+        raise SystemExit(
+            f"--base-url host '{host}' is not allowed; "
+            "use localhost, 127.0.0.1, or ::1"
+        )
+    return raw.rstrip("/")
+
+
+def resolve_output_path(raw: str) -> Path:
+    """Accept only output files inside the ./reports directory."""
+    reports_root = (Path.cwd() / "reports").resolve()
+    candidate = (Path.cwd() / raw).resolve()
+    if reports_root != candidate and reports_root not in candidate.parents:
+        raise SystemExit("--output-json must point inside the ./reports directory")
+    return candidate
 
 
 def http_json(
@@ -36,7 +75,7 @@ def http_json(
         req_headers.update(headers)
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:  # NOSONAR(S8703) URL is validated as local loopback by validate_base_url
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as err:
@@ -76,6 +115,8 @@ def main() -> None:
     parser.add_argument("--center-lng", type=float, default=77.5946)
     parser.add_argument("--output-json", default="")
     args = parser.parse_args()
+    base_url = validate_base_url(args.base_url)
+    output_path = resolve_output_path(args.output_json) if args.output_json else None
 
     print(
         f"Seeding {args.riders} riders, 1 restaurant, 20 customers near "
@@ -90,7 +131,7 @@ def main() -> None:
             "rider_capacity": args.rider_capacity,
         }
     ).encode("utf-8")
-    code, actors = http_json("POST", f"{args.base_url}/api/eval/actors", eval_body)
+    code, actors = http_json("POST", f"{base_url}/api/eval/actors", eval_body)
     if code not in (200, 201):
         raise SystemExit(f"Failed to seed eval actors: HTTP {code} {actors}")
 
@@ -104,7 +145,7 @@ def main() -> None:
         payload = json.dumps({"lat": lat, "lng": lng}).encode("utf-8")
         st, _ = http_json(
             "POST",
-            f"{args.base_url}/api/riders/{r['id']}/location",
+            f"{base_url}/api/riders/{r['id']}/location",
             payload,
             {"Authorization": f"Bearer {r['token']}"},
         )
@@ -139,7 +180,7 @@ def main() -> None:
         ).encode("utf-8")
         st, created = http_json(
             "POST",
-            f"{args.base_url}/api/orders",
+            f"{base_url}/api/orders",
             order_body,
             {
                 "Authorization": f"Bearer {customer['token']}",
@@ -162,7 +203,7 @@ def main() -> None:
         ).encode("utf-8")
         sig = sign_webhook(args.webhook_secret, wh_body)
         wh_st, _ = http_json(
-            "POST", f"{args.base_url}/api/payments/webhook", wh_body, {"X-Signature": sig}
+            "POST", f"{base_url}/api/payments/webhook", wh_body, {"X-Signature": sig}
         )
         if wh_st != 200:
             order_failures += 1
@@ -171,7 +212,7 @@ def main() -> None:
         for next_status in ("ACCEPTED", "READY"):
             st2, _ = http_json(
                 "POST",
-                f"{args.base_url}/api/orders/{oid}/status",
+                f"{base_url}/api/orders/{oid}/status",
                 json.dumps({"status": next_status}).encode("utf-8"),
                 {"Authorization": f"Bearer {restaurant['token']}"},
             )
@@ -198,7 +239,7 @@ def main() -> None:
         for r in riders:
             st, res = http_json(
                 "GET",
-                f"{args.base_url}/api/riders/{r['id']}/offers",
+                f"{base_url}/api/riders/{r['id']}/offers",
                 headers={"Authorization": f"Bearer {r['token']}"},
             )
             if st != 200:
@@ -207,7 +248,7 @@ def main() -> None:
                 oid = offer["order_id"]
                 acc_st, _ = http_json(
                     "POST",
-                    f"{args.base_url}/api/riders/{r['id']}/offers/{offer['offer_id']}/accept",
+                    f"{base_url}/api/riders/{r['id']}/offers/{offer['offer_id']}/accept",
                     b"{}",
                     {"Authorization": f"Bearer {r['token']}"},
                 )
@@ -249,8 +290,9 @@ def main() -> None:
         },
     }
     print(json.dumps(report, indent=2))
-    if args.output_json:
-        with open(args.output_json, "w", encoding="utf-8") as f:
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:  # NOSONAR(S8707) path is confined to ./reports by resolve_output_path
             json.dump(report, f, indent=2)
 
 

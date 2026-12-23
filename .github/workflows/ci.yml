@@ -34,7 +34,7 @@ jobs:
       - name: Run integration tests (Testcontainers)
         env:
           DOCKER_API_VERSION: "1.44"
-        run: mvn -B verify -Dtest=none -DfailIfNoTests=false
+        run: mvn -B verify -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
 
       - name: Build Docker image
         run: docker build -t tomato-live:ci .
