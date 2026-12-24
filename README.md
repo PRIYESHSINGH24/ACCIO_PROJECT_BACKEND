@@ -96,6 +96,8 @@ curl -X POST http://localhost:8080/api/payments/webhook \
 
 ## Local Setup & Execution
 
+### Option A: Docker Compose
+
 ```bash
 cp .env.example .env
 # Set JWT_SECRET and PAYMENT_WEBHOOK_SECRET in .env (never commit .env).
@@ -103,6 +105,46 @@ cp .env.example .env
 # Start infrastructure + backend:
 docker compose up --build
 ```
+
+### Option B: macOS with Homebrew services (no Docker)
+
+Run all commands from the project root with JDK 21.
+
+```bash
+# 1. Start PostgreSQL, Redis and RabbitMQ
+brew services start postgresql@15
+brew services start redis
+brew services start rabbitmq
+
+# 2. Create the database and user (first time only)
+psql postgres -c "CREATE ROLE tomatolive LOGIN PASSWORD 'tomatolive';"
+psql postgres -c "CREATE DATABASE tomatolive OWNER tomatolive;"
+
+# 3. Set JDK 21 (Maven must not use a newer JDK: Mockito fails on Java 27)
+export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
+export PATH="$JAVA_HOME/bin:$PATH"
+
+# 4. Start the backend
+export DATABASE_URL=jdbc:postgresql://localhost:5432/tomatolive
+export DATABASE_USERNAME=tomatolive
+export DATABASE_PASSWORD=tomatolive
+export REDIS_URL=redis://localhost:6379
+export RABBITMQ_URL=amqp://guest:guest@localhost:5672
+export JWT_SECRET=local-dev-only-change-me-32-byte-secret-key
+export PAYMENT_WEBHOOK_SECRET=local-webhook-secret
+export ENABLE_EVAL_ACTORS=true
+mvn -B spring-boot:run
+```
+
+Swagger UI: <http://localhost:8080/docs> — Health: <http://localhost:8080/actuator/health>
+
+In another terminal, run the full end-to-end flow (order -> signed payment -> dispatch offer -> delivery -> support -> tracking):
+
+```bash
+python3 scripts/smoke_test.py
+```
+
+Keep `ENABLE_EVAL_ACTORS=true` only on your local machine. Set it to `false` in deployed environments.
 
 ### Build & Tests
 
